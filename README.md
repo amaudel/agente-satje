@@ -50,12 +50,20 @@ Para el backend Python, ver [`extracted_api/README.md`](extracted_api/README.md)
 
 Configurar en `.env.local` (Vercel) / `.dev.vars` (Cloudflare Worker) — nunca commitear:
 
-- `OPENAI_API_KEY` — clave de OpenAI para el chat legal con IA.
+- `OPENAI_API_KEY` — clave de OpenAI para chat, análisis ejecutivo y cuantía; también mantiene separado el índice vectorial opcional existente.
+- `DEEPSEEK_API_KEY` — clave de la API de DeepSeek, solo en el servidor de Vercel.
+- `SATJE_ENABLE_DEEPSEEK=1` — habilita DeepSeek como opción del dashboard de Vercel. Sin esta habilitación explícita no se envían datos a DeepSeek.
 - `SATJE_API_BASE_URL`, `SATJE_API_KEY` — backend SATJE (`extracted_api`).
 - `SATJE_AUTH_PASSWORD` — contraseña de acceso al dashboard.
 - `UPSTASH_VECTOR_REST_URL`, `UPSTASH_VECTOR_REST_TOKEN` — motor RAG de precedentes (opcional).
 
 Ver `extracted_api/.env.example` para las variables del backend Python. También se usa `SATJE_SESSION_SECRET` (opcional) como clave de firma de la sesión.
+
+### Elegir proveedor de IA (Vercel)
+
+El selector permite usar OpenAI (`gpt-4o-mini`) o DeepSeek (`deepseek-flash`) para el chat legal, el análisis de la causa y la lectura de la cuantía. Una acción va a un solo proveedor y no se reintenta automáticamente con otro. Abrir una causa no genera automáticamente el resumen ni consulta la cuantía. Cambiar el selector inicia un chat sin el historial de la otra conversación. El índice opcional de Upstash, si ya está activo, conserva sus embeddings de OpenAI y no lo controla este selector.
+
+Las claves se guardan como secretos de Vercel; no van en el navegador ni en Git. Las suscripciones de chat no sustituyen la facturación de las API. Prueba primero con ejemplos ficticios y habilita DeepSeek para expedientes reales solo si tu organización autoriza ese destino y tratamiento de datos. No reutilices claves ni datos reales en una vista previa.
 
 ## Documentación
 

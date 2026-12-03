@@ -1,3 +1,4 @@
+import type { EstadoProveedores } from "./proveedor-ia.js";
 import type { ClasificacionEtapa, AnalisisCicloVidaMedida } from "./legal-analysis.js";
 import { construirResumenRapido, fechaLegible, juezNegoAbandono, type Tono } from "./resumen-rapido.js";
 import { esHito, fechaDe, juzgadoCorto, notasDeMemoria, ordenarRecientesPrimero } from "./cronologia.js";
@@ -22,11 +23,10 @@ function jsString(value: unknown): string {
   return JSON.stringify(String(value ?? "")).replace(/</g, "\\u003c");
 }
 
-export function generarDashboardHTML(datos: any, esLote: boolean = false, resultadosLote: any[] = []): string {
+export function generarDashboardHTML(datos: any, esLote: boolean = false, resultadosLote: any[] = [], proveedoresIA: EstadoProveedores = { openai: true, deepseek: false }): string {
   const causa = datos?.causa || "";
   const resumenIA = datos?.resumen_ejecutivo_ia || "No se ha realizado análisis aún.";
-  // Si viene marcado, el resumen se esta generando aparte y la pagina
-  // lo pedira sola al cargar (ver cargarResumenIA).
+  // Si hay datos y proveedor, se ofrece un resumen bajo demanda.
   const resumenPendiente = datos?.resumen_pendiente === true;
   const total = datos?.total_actuaciones || 0;
   const datosIncompletos = datos?.datos_incompletos === true;
@@ -198,6 +198,41 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       }
     };
 
+    function proveedorIAActual() {
+      var selector = document.getElementById('proveedorIA');
+      if (selector && (selector.value === 'openai' || selector.value === 'deepseek')) return selector.value;
+      return 'openai';
+    }
+
+    window.cambiarProveedorIA = function() {
+      window.iaRevision = (window.iaRevision || 0) + 1;
+      window.chatHistorial = [];
+      window.chatCausaActiva = '';
+      var aviso = document.getElementById('proveedorIAEstado');
+      if (aviso) aviso.textContent = 'Proveedor cambiado. El historial anterior no se enviará a este proveedor.';
+      var mensajes = document.getElementById('chatMessages');
+      if (mensajes) mensajes.textContent = 'Nueva conversación con ' + (proveedorIAActual() === 'deepseek' ? 'DeepSeek' : 'OpenAI') + '.';
+      ['resumenIaText', 'valorDemandaBox'].forEach(function(id) {
+        var box = document.getElementById(id);
+        if (box && box.getAttribute('data-ia-disponible') === '1') {
+          box.solicitudIA = null;
+          box.textContent = 'Pulsa el botón para consultar con el proveedor seleccionado.';
+        }
+      });
+    };
+
+    function solicitarIA(accion, datos) {
+      var selector = document.getElementById('proveedorIA');
+      if (selector && selector.selectedIndex === 0 && selector.value === '') {
+        return Promise.resolve({ ok: false, error: 'Elige un proveedor de IA habilitado.' });
+      }
+      return fetch('/?action=' + accion, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({}, datos, { proveedor: proveedorIAActual() }))
+      }).then(function(r) { return r.json(); });
+    }
+
     window.enviarMensajeChat = function(e) {
       if (e) e.preventDefault();
       var input = document.getElementById('chatInputText');
@@ -239,18 +274,15 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       window.chatHistorial = window.chatHistorial || [];
       if (!window.chatCausaActiva) window.chatCausaActiva = causaActualUrl || '';
 
-      fetch('/?action=chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'chat',
-          prompt: promptTexto,
-          causa: window.chatCausaActiva || causaActualUrl,
-          historial: window.chatHistorial.slice(-10)
-        })
+      var solicitudHistorial = window.chatHistorial;
+      solicitarIA('chat', {
+        action: 'chat',
+        prompt: promptTexto,
+        causa: window.chatCausaActiva || causaActualUrl,
+        historial: solicitudHistorial.slice(-10)
       })
-      .then(function(r) { return r.json(); })
       .then(function(res) {
+        if (window.chatHistorial !== solicitudHistorial) return;
         if (res.ok && res.respuesta) {
           window.chatHistorial.push({ role: 'user', content: promptTexto });
           window.chatHistorial.push({ role: 'assistant', content: String(res.respuesta) });
@@ -262,7 +294,7 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
             .replace(/\\n/g, '<br/>');
           aiBubble.innerHTML = formatted;
         } else {
-          aiBubble.innerHTML = "⚠️ No se pudo obtener respuesta del modelo. Revisa la clave OpenAI.";
+          aiBubble.textContent = "⚠️ " + (res.error || "No se pudo obtener respuesta del proveedor seleccionado.");
         }
         msgs.scrollTop = msgs.scrollHeight;
       })
@@ -287,9 +319,14 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       if (!box) return;
       var causa = new URLSearchParams(window.location.search).get('causa') || ${jsString(causa)};
       if (!causa) { box.innerHTML = '⚠️ No hay causa seleccionada.'; return; }
-      fetch('/?action=resumen-ia&causa=' + encodeURIComponent(causa))
-        .then(function(r) { return r.json(); })
+      var revision = window.iaRevision || 0;
+      if (box.solicitudIA) return;
+      var solicitud = {};
+      box.solicitudIA = solicitud;
+      box.textContent = 'Generando el resumen con el proveedor seleccionado…';
+      solicitarIA('resumen-ia', { causa: causa })
         .then(function(res) {
+          if (revision !== (window.iaRevision || 0)) return;
           if (res.ok && res.resumen) {
             box.innerHTML = formatoIA(res.resumen);
           } else {
@@ -297,8 +334,9 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
           }
         })
         .catch(function(err) {
-          box.innerHTML = '⚠️ Error de conexión: ' + esc(err.message);
-        });
+          if (revision === (window.iaRevision || 0)) box.innerHTML = '⚠️ Error de conexión: ' + esc(err.message);
+        })
+        .finally(function() { if (box.solicitudIA === solicitud) box.solicitudIA = null; });
     };
 
     function formatoDinero(valor, moneda) {
@@ -314,9 +352,14 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       if (!box) return;
       var causa = new URLSearchParams(window.location.search).get('causa') || ${jsString(causa)};
       if (!causa) { box.innerHTML = '⚠️ No hay causa seleccionada.'; return; }
-      fetch('/?action=valor-demanda&causa=' + encodeURIComponent(causa))
-        .then(function(r) { return r.json(); })
+      var revision = window.iaRevision || 0;
+      if (box.solicitudIA) return;
+      var solicitud = {};
+      box.solicitudIA = solicitud;
+      box.textContent = 'Buscando en los documentos del inicio…';
+      solicitarIA('valor-demanda', { causa: causa })
         .then(function(res) {
+          if (revision !== (window.iaRevision || 0)) return;
           if (!res.ok) {
             box.innerHTML = '⚠️ ' + esc(res.error || 'No se pudo leer el valor de la demanda.');
             return;
@@ -332,8 +375,9 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
             ' <span style="color:var(--text-muted); font-size:0.82rem;" title="' + esc(res.evidencia || '') + '">· leído por IA de ' + esc(fuente.tipo || 'un documento del expediente') + (fuente.nombreArchivo ? ' (' + esc(fuente.nombreArchivo) + ')' : '') + '; verificar con la demanda</span>';
         })
         .catch(function(err) {
-          box.innerHTML = '⚠️ Error de conexión: ' + esc(err.message);
-        });
+          if (revision === (window.iaRevision || 0)) box.innerHTML = '⚠️ Error de conexión: ' + esc(err.message);
+        })
+        .finally(function() { if (box.solicitudIA === solicitud) box.solicitudIA = null; });
     };
 
     // Secciones que se llenan aparte (resumen de IA, valor de la demanda). Se lanzan
@@ -360,10 +404,6 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
 
     window.cargarPendientes = function() {
       try { window.programarReintento(); } catch (e) { /* el reintento es opcional */ }
-      var box = document.getElementById('resumenIaText');
-      if (box && box.getAttribute('data-pendiente') === '1') window.cargarResumenIA();
-      var boxValor = document.getElementById('valorDemandaBox');
-      if (boxValor && boxValor.getAttribute('data-pendiente') === '1') window.cargarValorDemanda();
     };
 
     document.addEventListener('DOMContentLoaded', function() {
@@ -975,7 +1015,10 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
     .navbar { background: rgba(11, 15, 25, 0.85); backdrop-filter: blur(16px); border-bottom: 1px solid var(--border); padding: 1rem 2rem; position: sticky; top: 0; z-index: 100; display: flex; justify-content: space-between; align-items: center; }
     .brand { display: flex; align-items: center; gap: 0.75rem; font-weight: 800; font-size: 1.25rem; color: #fff; text-decoration: none; }
     .brand-logo { width: 34px; height: 34px; background: var(--accent-gradient); border-radius: 0.6rem; display: flex; align-items: center; justify-content: center; font-size: 1.1rem; box-shadow: 0 0 15px rgba(56, 189, 248, 0.4); }
-    .nav-actions { display: flex; align-items: center; gap: 1rem; }
+    .nav-actions { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+    .proveedor-control { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; font-size: .85rem; color: #e2e8f0; }
+    .proveedor-control select { background: #111827; color: #fff; border: 1px solid var(--border); border-radius: .45rem; padding: .4rem; font: inherit; }
+    @media (max-width: 640px) { .navbar { gap: .6rem; flex-wrap: wrap; padding: .65rem 1rem; } .navbar .status-pill { display: none; } }
     .status-pill { font-size: 0.8rem; font-weight: 600; color: var(--success); background: rgba(16, 185, 129, 0.12); padding: 0.35rem 0.8rem; border-radius: 2rem; border: 1px solid rgba(16, 185, 129, 0.3); display: flex; align-items: center; gap: 0.4rem; }
     .status-dot { width: 7px; height: 7px; background: var(--success); border-radius: 50%; box-shadow: 0 0 8px var(--success); }
 
@@ -1189,6 +1232,14 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       <span>Agente Judicial SATJE</span>
     </a>
     <div class="nav-actions">
+      <div class="proveedor-control">
+        <label for="proveedorIA">Proveedor de IA</label>
+        <select id="proveedorIA" onchange="window.cambiarProveedorIA()" aria-describedby="proveedorIAEstado">
+          ${proveedoresIA.openai ? '' : '<option value="" disabled selected>Elige un proveedor</option>'}
+          <option value="openai"${proveedoresIA.openai ? '' : ' disabled'}>OpenAI${proveedoresIA.openai ? '' : ' (sin configurar)'}</option>
+          <option value="deepseek"${proveedoresIA.deepseek ? '' : ' disabled'}>DeepSeek${proveedoresIA.deepseek ? '' : ' (no habilitado)'}</option>
+        </select>
+      </div>
       <div class="status-pill">
         <div class="status-dot"></div>
         <span>API SATJE En Vivo</span>
@@ -1202,6 +1253,7 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
       <div class="hero">
         <h1>Dashboard Procesal de Inteligencia Judicial</h1>
         <p>Plataforma Executive para Análisis Individual y Consulta en Lote</p>
+        <p id="proveedorIAEstado" role="status" style="font-size:.85rem;">La IA del chat, resumen y cuantía utiliza el proveedor seleccionado. No se cambia automáticamente.</p>
       </div>
 
       <!-- PESTAÑAS SUPERIORES DE NAVEGACIÓN (INDIVIDUAL VS LOTE) -->
@@ -1387,7 +1439,8 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
           <div class="franja-datos" aria-label="Otros datos">
             ${poseeSentencia ? '' : '<span><strong>Sentencia:</strong> aún no</span>'}
             <span><strong>Resoluciones:</strong> ${resolucionesCount}</span>
-            ${mostrarValorDemanda ? `<span style="flex:1 1 320px;"><strong>Valor de la demanda:</strong> <span id="valorDemandaBox" data-pendiente="1">⏳ buscando en los documentos del inicio…</span></span>` : ''}
+            ${mostrarValorDemanda ? `<span style="flex:1 1 320px;"><strong>Valor de la demanda:</strong> <span id="valorDemandaBox" data-ia-disponible="${resumenPendiente ? '1' : '0'}">No consultado.</span>
+              <button type="button" class="btn-copy" onclick="window.cargarValorDemanda()"${resumenPendiente ? '' : ' disabled'}>Consultar con IA</button></span>` : ''}
           </div>
 
           <!-- PANEL 2: MEDIDA CAUTELAR, STEPPER DE CICLO DE VIDA Y DETECTOR DE LAS 4 FECHAS -->
@@ -1566,10 +1619,11 @@ export function generarDashboardHTML(datos: any, esLote: boolean = false, result
         <div class="card">
           <div class="card-title">
             <span>🤖 Análisis de la IA</span>
-            <button class="btn-copy" onclick="copiarResumenIA()">📋 Copiar</button>
+            <button type="button" class="btn-copy" onclick="window.cargarResumenIA()"${resumenPendiente ? '' : ' disabled'}>Generar con IA</button>
+            <button type="button" class="btn-copy" onclick="copiarResumenIA()">📋 Copiar</button>
           </div>
-          <div class="ai-box" id="resumenIaText" data-pendiente="${resumenPendiente ? '1' : '0'}">${
-            resumenPendiente ? "🤖 Generando el resumen ejecutivo con IA… esto tarda unos segundos." : resumenHTML
+          <div class="ai-box" id="resumenIaText" data-ia-disponible="${resumenPendiente ? '1' : '0'}">${
+            resumenPendiente ? "Pulsa Generar con IA para usar el proveedor seleccionado." : resumenHTML
           }</div>
         </div>
 

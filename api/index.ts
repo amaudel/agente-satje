@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from "../lib/vercel-http-types.js";
 import OpenAI from "openai";
+import { crearIA, estadoProveedores, seleccionarProveedor } from "../lib/proveedor-ia.js";
 import {
   CATEGORIAS_INDICADORES,
   extraerAsuntoDeCaratula,
@@ -115,14 +116,13 @@ function resultadoNoProcesado(causa: string, motivo: string): ResultadoCausa {
   return fila;
 }
 
-// Genera el resumen ejecutivo con OpenAI. Vive aparte porque tarda 7-9 s:
-// la pagina lo pide a ?action=resumen-ia DESPUES de dibujarse, en vez de
+// Genera el resumen ejecutivo con el proveedor elegido. Vive aparte:
+// la página lo pide a ?action=resumen-ia tras una acción explícita, en vez de
 // bloquear el render esperandolo.
 async function generarResumenIA(
-  openaiKey: string,
+  ia: ReturnType<typeof crearIA>,
   resultado: Awaited<ReturnType<typeof procesarCausaIndividual>>
 ): Promise<string> {
-  const openai = new OpenAI({ apiKey: openaiKey });
   const promptSistema = `Eres un agente experto en análisis jurídico procesal en Ecuador (SATJE).
 ${PERSPECTIVA_COOPERATIVA}
 La pantalla ya muestra en tarjetas la etapa, la sentencia, la medida cautelar con sus fechas y el riesgo de abandono: NO repitas esos datos en lista.
@@ -134,8 +134,7 @@ Escribe un ANÁLISIS breve (entre 3 y 5 oraciones, un solo párrafo, sin título
     : "";
   const muestraActuaciones = resultado.actuaciones.slice(0, 25);
   const cv = resultado.cicloVidaMedida;
-  const completion = await openai.chat.completions.create({
-    model: "gpt-4o-mini",
+  const completion = await ia.completar({
     messages: [
       { role: "system", content: promptSistema },
       {
@@ -179,6 +178,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const openaiKey = process.env.OPENAI_API_KEY;
+    const proveedoresIA = estadoProveedores();
     const authPassword = process.env.SATJE_AUTH_PASSWORD;
 
     const acceptHeader = req.headers["accept"] || "";
@@ -242,6 +242,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       bodyData = {};
     }
 
+    function proveedorSolicitado() {
+      const valor = bodyData.proveedor !== undefined ? bodyData.proveedor : req.query.proveedor;
+      const sitio = req.headers["sec-fetch-site"];
+      if (valor === "deepseek" && sitio !== undefined && sitio !== "same-origin") {
+        return { ok: false, status: 403, error: "Selecciona DeepSeek desde la aplicación de SATJE." } as const;
+      }
+      return seleccionarProveedor(valor, req.method);
+    }
+
     // 2. ENDPOINT DE CHAT LEGAL DE IA
     if (req.query.action === "chat" || bodyData.action === "chat" || (req.method === "POST" && bodyData.prompt)) {
       // Vercel corta la funcion a los 60 s (vercel.json): se deja margen.
@@ -255,9 +264,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(200).json({ ok: true, respuesta: "👋 ¡Hola! Soy tu Asistente Legal. Escribe una pregunta sobre la causa o selecciona uno de los chips de acción." });
       }
 
-      if (!openaiKey) {
-        return res.status(500).json({ ok: false, error: "API Key de OpenAI no configurada." });
-      }
+      const proveedor = proveedorSolicitado();
+      if (!proveedor.ok) return res.status(proveedor.status).json({ ok: false, error: proveedor.error });
 
       const chatBaseUrl = process.env.SATJE_API_BASE_URL || "https://api.asitentekairon.cloud";
       const chatApiKey = process.env.SATJE_API_KEY || "";
@@ -299,7 +307,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (notaMemoria) contextoExpediente.memoriaPrevia = notaMemoria;
 
       try {
-        const openai = new OpenAI({ apiKey: openaiKey });
+        const ia = crearIA(proveedor);
         const toolCtx: ChatToolContext = { baseUrl: chatBaseUrl, apiKey: chatApiKey, causaActual: causaSolicitada, memoria: memoriaCfg };
 
         const messages: any[] = [
@@ -333,8 +341,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
           limiteMs: limiteChatMs,
           reservaRespuestaMs: 10000,
           llamarModelo: async (msgs, conHerramientas) => {
-            const completion = await openai.chat.completions.create({
-              model: "gpt-4o-mini",
+            const completion = await ia.completar({
               messages: msgs,
               ...(conHerramientas ? { tools: memoriaCfg ? [...CHAT_TOOLS, ...CHAT_TOOLS_MEMORIA] : CHAT_TOOLS } : {}),
               temperature: 0.3,
@@ -353,7 +360,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
           },
         });
 
-        return res.status(200).json({ ok: true, respuesta: respuestaIa, causaActiva: causaActiva || null });
+        return res.status(200).json({ ok: true, respuesta: respuestaIa, causaActiva: causaActiva || null, proveedor: proveedor.id });
       } catch (errChat: any) {
         return res.status(500).json({ ok: false, error: mensajeErrorPublico(errChat, "chat") });
       }
@@ -751,7 +758,8 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
     if (req.query.action === "valor-demanda" || bodyData.action === "valor-demanda") {
       const causaValor = String(bodyData.causa || req.query.causa || "").trim();
       if (!causaValor) return res.status(400).json({ ok: false, error: "Falta la causa." });
-      if (!openaiKey) return res.status(500).json({ ok: false, error: "API Key de OpenAI no configurada." });
+      const proveedor = proveedorSolicitado();
+      if (!proveedor.ok) return res.status(proveedor.status).json({ ok: false, error: proveedor.error });
       const baseUrlValor = process.env.SATJE_API_BASE_URL || "https://api.asitentekairon.cloud";
       const apiKeyValor = process.env.SATJE_API_KEY;
       if (!apiKeyValor) return res.status(500).json({ ok: false, error: "SATJE_API_KEY no esta configurado en el servidor." });
@@ -813,9 +821,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
           });
         }
 
-        const openai = new OpenAI({ apiKey: openaiKey });
-        const completion = await openai.chat.completions.create({
-          model: "gpt-4o-mini",
+        const completion = await crearIA(proveedor).completar({
           temperature: 0,
           max_tokens: 300,
           response_format: { type: "json_object" },
@@ -832,7 +838,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
         }
         const resultadoValor = interpretarRespuestaValor(propuesta, docs);
         console.log(`[valor] causa=${r.causa} modelo_encontrado=${propuesta?.encontrado === true} aceptado=${resultadoValor.encontrado}${resultadoValor.encontrado ? "" : " motivo=" + resultadoValor.motivo}`);
-        return res.status(200).json({ ok: true, ...resultadoValor });
+        return res.status(200).json({ ok: true, ...resultadoValor, proveedor: proveedor.id });
       } catch (errValor: any) {
         return res.status(500).json({ ok: false, error: mensajeErrorPublico(errValor, "valor") });
       }
@@ -843,7 +849,8 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
     if (req.query.action === "resumen-ia" || bodyData.action === "resumen-ia") {
       const causaResumen = String(req.query.causa || bodyData.causa || "").trim();
       if (!causaResumen) return res.status(400).json({ ok: false, error: "Falta la causa." });
-      if (!openaiKey) return res.status(500).json({ ok: false, error: "API Key de OpenAI no configurada." });
+      const proveedor = proveedorSolicitado();
+      if (!proveedor.ok) return res.status(proveedor.status).json({ ok: false, error: proveedor.error });
 
       const baseUrlResumen = process.env.SATJE_API_BASE_URL || "https://api.asitentekairon.cloud";
       const apiKeyResumen = process.env.SATJE_API_KEY;
@@ -860,8 +867,8 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
         if (resultadoResumen.actuaciones.length === 0) {
           return res.status(404).json({ ok: false, error: "El expediente no registra actuaciones." });
         }
-        const resumen = await generarResumenIA(openaiKey, resultadoResumen);
-        return res.status(200).json({ ok: true, resumen });
+        const resumen = await generarResumenIA(crearIA(proveedor), resultadoResumen);
+        return res.status(200).json({ ok: true, resumen, proveedor: proveedor.id });
       } catch (errResumen: any) {
         return res.status(500).json({ ok: false, error: mensajeErrorPublico(errResumen, "resumen-ia") });
       }
@@ -891,7 +898,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
           uso: "Consulta Individual: ?causa=NUMERO | Consulta en Lote: ?causas=NUM1,NUM2",
         });
       }
-      return res.setHeader("Content-Type", "text/html; charset=utf-8").send(generarDashboardHTML(null));
+      return res.setHeader("Content-Type", "text/html; charset=utf-8").send(generarDashboardHTML(null, false, [], proveedoresIA));
     }
 
     const listaCausas = causasRaw
@@ -949,7 +956,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
 
       return res
         .setHeader("Content-Type", "text/html; charset=utf-8")
-        .send(generarDashboardHTML({ causa: causasRaw }, true, resultadosLote));
+        .send(generarDashboardHTML({ causa: causasRaw }, true, resultadosLote, proveedoresIA));
     }
 
     // MODO INDIVIDUAL (PESTAÑA 1)
@@ -981,11 +988,10 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
     let resumenIA = resultadoIndividual.backendError
       ? `⚠️ No se pudo consultar la API de SATJE para la causa ${resultadoIndividual.causa} (${resultadoIndividual.backendError}). Esto es una falla de conexión, no significa que la causa esté vacía — intenta de nuevo en unos minutos.`
       : `La causa número ${resultadoIndividual.causa} no registra actuaciones en la API del SATJE en este momento.`;
-    // El resumen NO se genera aqui: tarda 7-9 s (medido) y bloqueaba el
-    // dibujado. La pagina lo pide aparte a ?action=resumen-ia y se rellena
-    // sola cuando llega.
+    // El resumen de IA se pide de forma explícita al proveedor elegido.
+    // La consulta inicial no genera el resumen ni extrae la cuantía.
     const msIA = 0;
-    const resumenPendiente = Boolean(openaiKey) && actuaciones.length > 0;
+    const resumenPendiente = (proveedoresIA.openai || proveedoresIA.deepseek) && actuaciones.length > 0;
 
     // SINCRONIZACIÓN Y BÚSQUEDA EN UPSTASH VECTOR DB (1536-dim Embedding + RAG MEDIDAS CAUTELARES)
     let vectorDbStatus = {
@@ -1146,7 +1152,7 @@ El expediente en inspeccion llega en el siguiente mensaje, entre <expediente> y 
       return res.status(200).json(payloadRespuesta);
     }
 
-    return res.setHeader("Content-Type", "text/html; charset=utf-8").send(generarDashboardHTML(payloadRespuesta));
+    return res.setHeader("Content-Type", "text/html; charset=utf-8").send(generarDashboardHTML(payloadRespuesta, false, [], proveedoresIA));
 
   } catch (globalErr: any) {
     return res.status(500).json({
