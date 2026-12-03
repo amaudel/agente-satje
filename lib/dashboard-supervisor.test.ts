@@ -397,10 +397,10 @@ test("valor de la demanda: la tarjeta solo existe cuando hay una causa con actua
   assert.ok(generarDashboardHTML({ causa: "01333-2026-10304", total_actuaciones: 10 }).includes('id="valorDemandaBox"'));
 });
 
-// ---- Al consultar desde la propia pagina (sin recargar) tambien deben cargarse
-// las secciones pendientes: resumen de IA y valor de la demanda.
+// La consulta de SATJE no genera cargos ni transmite texto por sí sola.
+// Las acciones de IA se disparan solo al pulsar los botones.
 
-test("consulta sin recargar: se lanzan el resumen de IA y el valor de la demanda", async () => {
+test("consulta sin recargar: no llama automáticamente a la IA", async () => {
   const llamadas: string[] = [];
   const { sandbox, el } = crearEntorno(async (url: string) => {
     llamadas.push(url);
@@ -426,6 +426,27 @@ test("consulta sin recargar: se lanzan el resumen de IA y el valor de la demanda
   sandbox.ejecutarConsultaClientSide("/?causa=01333-2026-04436");
   for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 5));
 
-  assert.ok(llamadas.some((u) => u.includes("resumen-ia")), "no pidio el resumen de IA");
-  assert.ok(llamadas.some((u) => u.includes("valor-demanda")), "no pidio el valor de la demanda");
+  assert.deepEqual(llamadas, ["/?causa=01333-2026-04436"]);
+});
+
+
+test("el selector envía DeepSeek solo al pedir una acción y separa el chat anterior", async () => {
+  const llamadas: any[] = [];
+  const { sandbox, el } = crearEntorno(async (url, init) => {
+    llamadas.push({ url, method: init.method, body: JSON.parse(init.body) });
+    return { ok: true, json: async () => ({ ok: true, encontrado: false, resumen: "Dato ficticio" }) };
+  }, { causa: "01333-2026-10304", total_actuaciones: 10 });
+  sandbox.chatHistorial = [{ role: "user", content: "No reenviar este turno" }];
+  el("resumenIaText").getAttribute = () => "1";
+  el("valorDemandaBox").getAttribute = () => "1";
+  el("proveedorIA").value = "deepseek";
+  sandbox.cambiarProveedorIA();
+  assert.equal(sandbox.chatHistorial.length, 0);
+  assert.equal(llamadas.length, 0);
+  sandbox.cargarResumenIA();
+  sandbox.cargarValorDemanda();
+  assert.deepEqual(llamadas.map((x) => [x.url, x.method, x.body.proveedor]), [
+    ["/?action=resumen-ia", "POST", "deepseek"],
+    ["/?action=valor-demanda", "POST", "deepseek"],
+  ]);
 });
